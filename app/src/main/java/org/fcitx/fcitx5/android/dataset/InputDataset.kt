@@ -3,6 +3,7 @@ package org.fcitx.fcitx5.android.dataset
 
 import android.content.ContentValues
 import android.content.Context
+import android.database.DatabaseUtils
 import android.database.sqlite.SQLiteDatabase
 import android.os.Build
 import android.os.SystemClock
@@ -25,7 +26,9 @@ import java.util.zip.GZIPOutputStream
 
 /** Opt-in text dataset. Separate from performance telemetry, logcat and clipboard backups. */
 object InputDataset {
-    const val LIMIT_BYTES = 256L * 1024 * 1024
+    const val LIMIT_BYTES = 1024L * 1024 * 1024
+    private const val STORAGE_LIMIT = "storage_limit"
+    private const val BUFFER_DB_VERSION = 1
     private val io = Executors.newSingleThreadExecutor { r -> Thread(r, "InputDataset").apply { priority = Thread.MIN_PRIORITY } }.asCoroutineDispatcher()
     private val scope = CoroutineScope(SupervisorJob() + io)
     private data class Write(val generation: Long, val json: String?, val barrier: CompletableDeferred<Unit>? = null)
@@ -46,13 +49,19 @@ object InputDataset {
             val text = item.json ?: continue
             val size = text.toByteArray(Charsets.UTF_8).size
             val database = database()
-            if (bytes + size > LIMIT_BYTES) { pause("storage_limit"); continue }
+            if (bytes + size > LIMIT_BYTES) { pause(STORAGE_LIMIT); continue }
             database.insertOrThrow("events", null, ContentValues().apply { put("json", text); put("bytes", size) })
             bytes += size
             app?.let { TelemetrySync.dataWritten(it) }
         } catch (_: Exception) { pause("write_error") }
     } } }
     fun initialize(context: Context) { app = context.applicationContext }
+    fun openExistingBuffer(context: Context) {
+        initialize(context)
+        scope.launch {
+            if (databaseFile(context).isFile) runCatching { database() }
+        }
+    }
     private fun prefs() = checkNotNull(app).getSharedPreferences("input_dataset", Context.MODE_PRIVATE)
     fun enabled(context: Context): Boolean { initialize(context); return runCatching { prefs().getBoolean("enabled", false) }.getOrDefault(false) }
     fun setEnabled(context: Context, value: Boolean) {
@@ -61,10 +70,19 @@ object InputDataset {
     }
     private fun pause(reason: String) {
         active = null; pending.clear(); pendingKeys.clear()
-        runCatching { prefs().edit().putBoolean("enabled", false).putString("pause_reason", reason).apply() }
-        app?.let { TelemetrySettings.setPerformance(it, false) }
+        runCatching {
+            val edit = prefs().edit().putString("pause_reason", reason)
+            if (reason != STORAGE_LIMIT) edit.putBoolean("enabled", false)
+            edit.apply()
+        }
+        if (reason != STORAGE_LIMIT) app?.let { TelemetrySettings.setPerformance(it, false) }
     }
     fun pauseReason(): String = runCatching { prefs().getString("pause_reason", "").orEmpty() }.getOrDefault("")
+    private fun resumeAfterFreeingSpace() {
+        if (bytes < LIMIT_BYTES && pauseReason() == STORAGE_LIMIT) {
+            prefs().edit().remove("pause_reason").apply()
+        }
+    }
     fun excluded(): Set<String> = runCatching { prefs().getStringSet("excluded", emptySet())!!.toSet() }.getOrDefault(emptySet())
     fun setExcluded(values: Set<String>) { active = null; pending.clear(); pendingKeys.clear(); prefs().edit().putStringSet("excluded", values).apply() }
     fun observedApps(): Set<String> = runCatching { prefs().getStringSet("observed_apps", emptySet())!!.toSet() }.getOrDefault(emptySet())
@@ -76,7 +94,7 @@ object InputDataset {
     fun session(context: Context, info: EditorInfo?): String? {
         initialize(context)
         val unlocked = Build.VERSION.SDK_INT < 24 || (context.getSystemService(Context.USER_SERVICE) as UserManager).isUserUnlocked
-        if (!unlocked || !enabled(context) || !SuzuContextPolicy.allows(info) || info?.packageName in excluded()) {
+        if (!unlocked || !enabled(context) || pauseReason() == STORAGE_LIMIT || !SuzuContextPolicy.allows(info) || info?.packageName in excluded()) {
             active = null; pending.clear(); pendingKeys.clear(); return null
         }
         val pkg = info?.packageName.orEmpty()
@@ -144,25 +162,72 @@ object InputDataset {
     fun event(type: String, fields: JSONObject = JSONObject()) { record(active, fields.put("type", type)) }
     fun performance(context: Context, data: JSONObject) {
         initialize(context)
-        if (!TelemetrySettings.performance(context) || (Build.VERSION.SDK_INT >= 24 && !(context.getSystemService(Context.USER_SERVICE) as UserManager).isUserUnlocked)) return
+        if (Build.VERSION.SDK_INT >= 24 && !(context.getSystemService(Context.USER_SERVICE) as UserManager).isUserUnlocked) return
+        if (!TelemetrySettings.performance(context) || pauseReason() == STORAGE_LIMIT) return
         val line = JSONObject().put("type", "completion_performance").put("wall_time_ms", System.currentTimeMillis())
             .put("app_version", BuildConfig.VERSION_NAME).put("build_commit", BuildConfig.BUILD_GIT_HASH).put("performance", data).toString()
         if (queue.trySend(Write(generation.get(), line)).isFailure) pause("queue_full")
     }
+    private fun databaseFile(context: Context) = File(context.noBackupFilesDir, "input-dataset/events.sqlite")
+
     private fun database(): SQLiteDatabase {
         db?.let { return it }
-        val context = checkNotNull(app)
-        val file = File(context.noBackupFilesDir, "input-dataset/events.sqlite"); check(file.parentFile!!.mkdirs() || file.parentFile!!.isDirectory)
-        return SQLiteDatabase.openOrCreateDatabase(file, null).also {
-            it.enableWriteAheadLogging()
-            it.execSQL("CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, json TEXT NOT NULL, bytes INTEGER NOT NULL)")
-            it.execSQL("CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-            it.execSQL("CREATE TABLE IF NOT EXISTS uploads (destination TEXT PRIMARY KEY, last_seq INTEGER NOT NULL)")
-            it.execSQL("CREATE TABLE IF NOT EXISTS batches (destination TEXT PRIMARY KEY, id TEXT NOT NULL, generation TEXT NOT NULL, first_seq INTEGER NOT NULL, last_seq INTEGER NOT NULL, event_count INTEGER NOT NULL, sha256 TEXT NOT NULL, body BLOB NOT NULL)")
-            for (key in listOf("installation", "generation")) it.execSQL("INSERT OR IGNORE INTO metadata(key,value) VALUES(?,?)", arrayOf(key, UUID.randomUUID().toString()))
-            bytes = it.rawQuery("SELECT COALESCE(SUM(bytes),0) FROM events", null).use { c -> c.moveToFirst(); c.getLong(0) }
-            db = it
+        val file = databaseFile(checkNotNull(app))
+        check(file.parentFile!!.mkdirs() || file.parentFile!!.isDirectory)
+        val database = SQLiteDatabase.openOrCreateDatabase(file, null)
+        try {
+            initializeDatabase(database)
+            bytes = DatabaseUtils.longForQuery(database, "SELECT COALESCE(SUM(bytes),0) FROM events", null)
+            resumeAfterFreeingSpace()
+            db = database
+            return database
+        } catch (error: Exception) {
+            database.close()
+            throw error
         }
+    }
+
+    internal fun initializeDatabase(database: SQLiteDatabase) {
+        val compact = DatabaseUtils.longForQuery(database, "PRAGMA auto_vacuum", null) != 1L
+        if (compact) database.execSQL("PRAGMA auto_vacuum=FULL")
+        database.enableWriteAheadLogging()
+        database.execSQL("CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, json TEXT NOT NULL, bytes INTEGER NOT NULL)")
+        database.execSQL("CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        database.execSQL("CREATE TABLE IF NOT EXISTS uploads (destination TEXT PRIMARY KEY, last_seq INTEGER NOT NULL)")
+        database.execSQL("CREATE TABLE IF NOT EXISTS batches (destination TEXT PRIMARY KEY, id TEXT NOT NULL, generation TEXT NOT NULL, first_seq INTEGER NOT NULL, last_seq INTEGER NOT NULL, event_count INTEGER NOT NULL, sha256 TEXT NOT NULL, body BLOB NOT NULL)")
+        for (key in listOf("installation", "generation")) {
+            database.execSQL("INSERT OR IGNORE INTO metadata(key,value) VALUES(?,?)", arrayOf(key, UUID.randomUUID().toString()))
+        }
+        if (database.version < BUFFER_DB_VERSION) {
+            database.beginTransaction()
+            try {
+                // Legacy destinations advanced their cursors only after validating a stored receipt.
+                val last = DatabaseUtils.longForQuery(database, "SELECT COALESCE(MAX(last_seq),0) FROM uploads", null)
+                if (last > 0) retireConfirmed(database, last)
+                database.version = BUFFER_DB_VERSION
+                database.setTransactionSuccessful()
+            } finally {
+                database.endTransaction()
+            }
+        }
+        if (compact && DatabaseUtils.longForQuery(database, "PRAGMA auto_vacuum", null) != 1L) {
+            // If disk space is tight, the buffer can open and compact on a later launch.
+            runCatching { database.execSQL("VACUUM") }
+        }
+        checkpoint(database)
+    }
+
+    private fun retireConfirmed(database: SQLiteDatabase, through: Long): Long {
+        val cutoff = arrayOf(through.toString())
+        val removed = DatabaseUtils.longForQuery(database, "SELECT COALESCE(SUM(bytes),0) FROM events WHERE seq<=?", cutoff)
+        database.delete("events", "seq<=?", cutoff)
+        // A sealed batch overlapping removed rows cannot be reused, even for a previous destination.
+        database.delete("batches", "first_seq<=?", cutoff)
+        return removed
+    }
+
+    private fun checkpoint(database: SQLiteDatabase) {
+        runCatching { database.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null).use { it.moveToFirst() } }
     }
     private suspend fun flush() { val done = CompletableDeferred<Unit>(); queue.send(Write(generation.get(), null, done)); done.await() }
     suspend fun stats(): Pair<Long, Long> { flush(); return withContext(io) {
@@ -207,12 +272,16 @@ object InputDataset {
         if (metadata("generation") != batch.generation) return@withContext false
         val exists = database.rawQuery("SELECT id,sha256 FROM batches WHERE destination=?", arrayOf(destination)).use { c -> c.moveToFirst() && c.getString(0) == batch.id && c.getString(1) == batch.sha256 }
         if (!exists) return@withContext false
+        val removed: Long
         database.beginTransaction()
         try {
             database.execSQL("INSERT OR REPLACE INTO uploads(destination,last_seq) VALUES(?,?)", arrayOf<Any>(destination, batch.last))
-            database.delete("batches", "destination=? AND id=?", arrayOf(destination, batch.id))
+            removed = retireConfirmed(database, batch.last)
             database.setTransactionSuccessful()
         } finally { database.endTransaction() }
+        bytes -= removed
+        resumeAfterFreeingSpace()
+        checkpoint(database)
         true
     }
     suspend fun export(output: OutputStream) {
@@ -225,7 +294,8 @@ object InputDataset {
                     .put("app_version", BuildConfig.VERSION_NAME).put("build_commit", BuildConfig.BUILD_GIT_HASH)
                     .put("device", JSONObject().put("manufacturer", Build.MANUFACTURER).put("model", Build.MODEL).put("sdk", Build.VERSION.SDK_INT))
                     .put("candidate_pool", "initial_16_plus_delivered_pages").put("candidate_consumed_ranges", JSONObject.NULL)
-                    .put("full_engine_replay", false).put("limit_bytes", LIMIT_BYTES).put("pause_reason", pauseReason())
+                    .put("full_engine_replay", false).put("data_scope", "local_buffer")
+                    .put("limit_bytes", LIMIT_BYTES).put("pause_reason", pauseReason())
                 zip.putNextEntry(ZipEntry("manifest.json")); zip.write(manifest.toString(2).toByteArray()); zip.closeEntry()
                 zip.putNextEntry(ZipEntry("events.jsonl"))
                 database().rawQuery("SELECT seq,json FROM events ORDER BY seq", null).use { cursor -> while (cursor.moveToNext()) {
@@ -244,7 +314,10 @@ object InputDataset {
                 database.execSQL("DELETE FROM events"); database.execSQL("DELETE FROM batches"); database.execSQL("DELETE FROM uploads")
                 database.execSQL("UPDATE metadata SET value=? WHERE key='generation'", arrayOf(UUID.randomUUID().toString())); database.setTransactionSuccessful()
             } finally { database.endTransaction() }
-            database.execSQL("VACUUM"); bytes = 0
+            bytes = 0
+            resumeAfterFreeingSpace()
+            database.execSQL("VACUUM")
+            checkpoint(database)
         }
     }
 }
