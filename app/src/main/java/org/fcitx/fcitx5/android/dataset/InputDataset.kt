@@ -188,9 +188,6 @@ object InputDataset {
     }
 
     internal fun initializeDatabase(database: SQLiteDatabase) {
-        val compact = DatabaseUtils.longForQuery(database, "PRAGMA auto_vacuum", null) != 1L
-        if (compact) database.execSQL("PRAGMA auto_vacuum=FULL")
-        database.enableWriteAheadLogging()
         database.execSQL("CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, json TEXT NOT NULL, bytes INTEGER NOT NULL)")
         database.execSQL("CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         database.execSQL("CREATE TABLE IF NOT EXISTS uploads (destination TEXT PRIMARY KEY, last_seq INTEGER NOT NULL)")
@@ -210,10 +207,15 @@ object InputDataset {
                 database.endTransaction()
             }
         }
-        if (compact && DatabaseUtils.longForQuery(database, "PRAGMA auto_vacuum", null) != 1L) {
+        if (DatabaseUtils.longForQuery(database, "PRAGMA auto_vacuum", null) != 1L) {
             // If disk space is tight, the buffer can open and compact on a later launch.
-            runCatching { database.execSQL("VACUUM") }
+            // Configure and rebuild before enabling WAL, which can recreate the writing connection.
+            runCatching {
+                database.execSQL("PRAGMA auto_vacuum=FULL")
+                database.execSQL("VACUUM")
+            }
         }
+        database.enableWriteAheadLogging()
         checkpoint(database)
     }
 
